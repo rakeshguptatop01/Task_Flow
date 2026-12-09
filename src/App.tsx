@@ -105,6 +105,8 @@ export function App() {
 
   const captureInputRef = useRef<HTMLTextAreaElement | null>(null);
   const syncInFlightRef = useRef(false);
+  const pendingPushesRef = useRef(0);
+  const lastSyncAtRef = useRef(0);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -153,31 +155,45 @@ export function App() {
   };
 
   // Sync from Google Sheets (flushes any offline queued actions first)
-  const syncFromSheets = useCallback(async () => {
-    const url = getGasUrl();
-    if (!url) {
-      setSyncState('local');
-      return;
-    }
-    if (syncInFlightRef.current) return;
-    syncInFlightRef.current = true;
-    setSyncState('syncing');
-    try {
-      const remaining = await flushPendingQueue(url);
-      if (remaining > 0) {
-        setSyncState('error');
+  const syncFromSheets = useCallback(
+    async (silentOrEvent?: boolean | unknown) => {
+      const silent = silentOrEvent === true;
+      const url = getGasUrl();
+      if (!url) {
+        setSyncState('local');
         return;
       }
-      const remote = await fetchRemoteTasks(url);
-      setTasks(remote);
-      setSyncState('synced');
-    } catch {
-      setSyncState('error');
-      showToast('Offline — changes saved locally and will auto-sync');
-    } finally {
-      syncInFlightRef.current = false;
-    }
-  }, [showToast]);
+      if (syncInFlightRef.current) return;
+      if (silent && pendingPushesRef.current > 0) return;
+
+      syncInFlightRef.current = true;
+      if (!silent) setSyncState('syncing');
+      try {
+        const remaining = await flushPendingQueue(url);
+        if (remaining > 0) {
+          setSyncState('error');
+          return;
+        }
+        // Re-check after await in case user triggered a local optimistic write
+        if (silent && pendingPushesRef.current > 0) return;
+
+        const remote = await fetchRemoteTasks(url);
+        if (silent && pendingPushesRef.current > 0) return;
+
+        setTasks(remote);
+        lastSyncAtRef.current = Date.now();
+        setSyncState('synced');
+      } catch {
+        setSyncState('error');
+        if (!silent) {
+          showToast('Offline — changes saved locally and will auto-sync');
+        }
+      } finally {
+        syncInFlightRef.current = false;
+      }
+    },
+    [showToast]
+  );
 
   useEffect(() => {
     if (getGasUrl()) {
@@ -185,31 +201,131 @@ export function App() {
     }
   }, [syncFromSheets]);
 
-  // Auto-retry offline queue when internet connection returns
+  // Active-only two-way auto-sync: polls while visible & active, pauses completely when hidden/idle/offline
   useEffect(() => {
-    const onOnline = () => {
-      if (getGasUrl()) {
-        syncFromSheets();
+    const POLL_INTERVAL_MS = 20_000;
+    const IDLE_TIMEOUT_MS = 2 * 60 * 1000;
+    const MIN_RESUME_GAP_MS = 4_000;
+
+    let lastActivityAt = Date.now();
+    let wasIdle = false;
+    let timerId: number | null = null;
+
+    const isVisibleAndOnline = () =>
+      document.visibilityState === 'visible' && navigator.onLine && !!getGasUrl();
+
+    const isIdle = () => Date.now() - lastActivityAt >= IDLE_TIMEOUT_MS;
+
+    const stopPolling = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
       }
     };
+
+    const startPolling = () => {
+      if (timerId !== null || !isVisibleAndOnline() || isIdle()) return;
+      timerId = window.setInterval(() => {
+        if (!isVisibleAndOnline() || isIdle()) {
+          if (isIdle()) wasIdle = true;
+          stopPolling();
+          return;
+        }
+        syncFromSheets(true);
+      }, POLL_INTERVAL_MS);
+    };
+
+    const syncIfStale = () => {
+      if (!isVisibleAndOnline()) return;
+      if (Date.now() - lastSyncAtRef.current >= MIN_RESUME_GAP_MS) {
+        syncFromSheets(true);
+      }
+      startPolling();
+    };
+
+    const onActivity = () => {
+      lastActivityAt = Date.now();
+      if (wasIdle) {
+        wasIdle = false;
+        syncIfStale();
+      } else {
+        startPolling();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        lastActivityAt = Date.now();
+        wasIdle = false;
+        syncIfStale();
+      } else {
+        stopPolling();
+      }
+    };
+
+    const onFocus = () => {
+      lastActivityAt = Date.now();
+      wasIdle = false;
+      syncIfStale();
+    };
+
+    const onOnline = () => {
+      lastActivityAt = Date.now();
+      wasIdle = false;
+      if (getGasUrl()) {
+        syncFromSheets();
+        startPolling();
+      }
+    };
+
+    const onOffline = () => {
+      stopPolling();
+    };
+
+    startPolling();
+
+    const activityEvents: (keyof WindowEventMap)[] = [
+      'pointerdown',
+      'keydown',
+      'touchstart',
+      'scroll',
+    ];
+    activityEvents.forEach((evt) =>
+      window.addEventListener(evt, onActivity, { passive: true })
+    );
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onFocus);
     window.addEventListener('online', onOnline);
-    return () => window.removeEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+
+    return () => {
+      stopPolling();
+      activityEvents.forEach((evt) => window.removeEventListener(evt, onActivity));
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
   }, [syncFromSheets]);
 
-  const backgroundPush = useCallback(
-    (payload: RemotePayload) => {
-      const url = getGasUrl();
-      if (!url) return;
-      setSyncState('syncing');
-      pushRemoteAction(url, payload)
-        .then(() => setSyncState('synced'))
-        .catch(() => {
-          enqueuePendingAction(payload);
-          setSyncState('error');
-        });
-    },
-    []
-  );
+  const backgroundPush = useCallback((payload: RemotePayload) => {
+    const url = getGasUrl();
+    if (!url) return;
+    pendingPushesRef.current += 1;
+    setSyncState('syncing');
+    pushRemoteAction(url, payload)
+      .then(() => {
+        lastSyncAtRef.current = Date.now();
+        setSyncState('synced');
+      })
+      .catch(() => {
+        enqueuePendingAction(payload);
+        setSyncState('error');
+      })
+      .finally(() => {
+        pendingPushesRef.current = Math.max(0, pendingPushesRef.current - 1);
+      });
+  }, []);
 
   // Instant Optimistic Actions
   const handleAddTask = ({
