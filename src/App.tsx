@@ -104,6 +104,7 @@ export function App() {
   );
 
   const captureInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const syncInFlightRef = useRef(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -158,6 +159,8 @@ export function App() {
       setSyncState('local');
       return;
     }
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
     setSyncState('syncing');
     try {
       const remaining = await flushPendingQueue(url);
@@ -171,6 +174,8 @@ export function App() {
     } catch {
       setSyncState('error');
       showToast('Offline — changes saved locally and will auto-sync');
+    } finally {
+      syncInFlightRef.current = false;
     }
   }, [showToast]);
 

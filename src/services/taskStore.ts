@@ -116,6 +116,24 @@ function seedDemoTasks(): TaskItem[] {
   ];
 }
 
+export function deduplicateTasks(tasks: TaskItem[]): TaskItem[] {
+  const byId = new Map<string, TaskItem>();
+  for (const t of tasks) {
+    if (!t.id) continue;
+    const prev = byId.get(t.id);
+    if (!prev) {
+      byId.set(t.id, t);
+    } else {
+      const prevTime = new Date(prev.updatedAt || prev.notedOn || 0).getTime();
+      const nextTime = new Date(t.updatedAt || t.notedOn || 0).getTime();
+      if (nextTime >= prevTime) {
+        byId.set(t.id, t);
+      }
+    }
+  }
+  return Array.from(byId.values());
+}
+
 export function loadLocalTasks(): TaskItem[] {
   try {
     const raw = localStorage.getItem(TASKS_STORAGE_KEY);
@@ -125,7 +143,7 @@ export function loadLocalTasks(): TaskItem[] {
       localStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(seeded));
       return seeded;
     }
-    return JSON.parse(raw) as TaskItem[];
+    return deduplicateTasks(JSON.parse(raw) as TaskItem[]);
   } catch {
     return [];
   }
@@ -146,10 +164,11 @@ export async function fetchRemoteTasks(gasUrl: string): Promise<TaskItem[]> {
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = await res.json();
   if (!data.ok) throw new Error(data.error || 'Failed to fetch tasks');
-  return ((data.tasks || []) as TaskItem[]).map((t) => ({
+  const normalized = ((data.tasks || []) as TaskItem[]).map((t) => ({
     ...t,
     scheduledDate: normalizeDateISO(t.scheduledDate),
   }));
+  return deduplicateTasks(normalized);
 }
 
 export type RemotePayload =
@@ -178,25 +197,70 @@ export function savePendingQueue(queue: RemotePayload[]): void {
 
 export function enqueuePendingAction(payload: RemotePayload): void {
   const queue = loadPendingQueue();
-  queue.push(payload);
+
+  if (payload.action === 'create') {
+    const alreadyQueued = queue.some(
+      (item) => item.action === 'create' && item.task.id === payload.task.id
+    );
+    if (alreadyQueued) return;
+    queue.push(payload);
+  } else if (payload.action === 'update' || payload.action === 'reschedule') {
+    const filtered = queue.filter(
+      (item) =>
+        !(
+          (item.action === 'update' || item.action === 'reschedule') &&
+          item.task.id === payload.task.id
+        )
+    );
+    filtered.push(payload);
+    savePendingQueue(filtered);
+    return;
+  } else if (payload.action === 'delete') {
+    const filtered = queue.filter(
+      (item) =>
+        !(
+          (item.action === 'update' || item.action === 'reschedule') &&
+          item.task.id === payload.id
+        ) &&
+        !(item.action === 'delete' && item.id === payload.id)
+    );
+    filtered.push(payload);
+    savePendingQueue(filtered);
+    return;
+  } else {
+    queue.push(payload);
+  }
+
   savePendingQueue(queue);
 }
 
-export async function flushPendingQueue(gasUrl: string): Promise<number> {
-  const queue = loadPendingQueue();
-  if (queue.length === 0) return 0;
+let inFlightFlush: Promise<number> | null = null;
 
-  const remaining: RemotePayload[] = [];
-  for (let i = 0; i < queue.length; i++) {
-    try {
-      await pushRemoteAction(gasUrl, queue[i]);
-    } catch {
-      remaining.push(...queue.slice(i));
-      break;
+export async function flushPendingQueue(gasUrl: string): Promise<number> {
+  if (inFlightFlush) return inFlightFlush;
+
+  inFlightFlush = (async () => {
+    const queue = loadPendingQueue();
+    if (queue.length === 0) return 0;
+
+    const remaining: RemotePayload[] = [];
+    for (let i = 0; i < queue.length; i++) {
+      try {
+        await pushRemoteAction(gasUrl, queue[i]);
+      } catch {
+        remaining.push(...queue.slice(i));
+        break;
+      }
     }
+    savePendingQueue(remaining);
+    return remaining.length;
+  })();
+
+  try {
+    return await inFlightFlush;
+  } finally {
+    inFlightFlush = null;
   }
-  savePendingQueue(remaining);
-  return remaining.length;
 }
 
 export async function pushRemoteAction(

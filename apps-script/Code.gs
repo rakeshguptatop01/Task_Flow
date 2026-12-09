@@ -132,7 +132,8 @@ function taskToRow_(task, sNo) {
 function getAllTasks_() {
   const ss = getSpreadsheet_();
   setupSheets();
-  const tasks = [];
+  const byId = {};
+  const orderedIds = [];
 
   ALL_SHEETS.forEach((sheetName) => {
     const sheet = ss.getSheetByName(sheetName);
@@ -142,15 +143,28 @@ function getAllTasks_() {
     const values = sheet.getRange(2, 1, lastRow - 1, HEADERS.length).getValues();
     values.forEach((row) => {
       if ((row[0] || row[3]) && String(row[8] || '') !== 'Void') {
-        tasks.push(rowToTask_(row, sheetName));
+        const task = rowToTask_(row, sheetName);
+        if (!task.id) return;
+        if (!byId[task.id]) {
+          byId[task.id] = task;
+          orderedIds.push(task.id);
+        } else {
+          const prevTime = new Date(byId[task.id].updatedAt || byId[task.id].notedOn || 0).getTime();
+          const nextTime = new Date(task.updatedAt || task.notedOn || 0).getTime();
+          if (nextTime >= prevTime) {
+            byId[task.id] = task;
+          }
+        }
       }
     });
   });
 
-  return tasks;
+  return orderedIds.map((id) => byId[id]);
 }
 
-function findTaskRow_(ss, id) {
+function findAllTaskRows_(ss, id) {
+  const matches = [];
+  if (!id) return matches;
   for (let i = 0; i < ALL_SHEETS.length; i++) {
     const sheetName = ALL_SHEETS[i];
     const sheet = ss.getSheetByName(sheetName);
@@ -160,11 +174,16 @@ function findTaskRow_(ss, id) {
     const ids = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
     for (let r = 0; r < ids.length; r++) {
       if (String(ids[r][0]) === String(id)) {
-        return { sheet, sheetName, rowIndex: r + 2 };
+        matches.push({ sheet, sheetName, rowIndex: r + 2 });
       }
     }
   }
-  return null;
+  return matches;
+}
+
+function findTaskRow_(ss, id) {
+  const matches = findAllTaskRows_(ss, id);
+  return matches.length > 0 ? matches[0] : null;
 }
 
 function renumberSheet_(sheet) {
@@ -180,6 +199,22 @@ function renumberSheet_(sheet) {
 function createTask_(payload) {
   const ss = getSpreadsheet_();
   setupSheets();
+
+  // Idempotency guard: if this task ID already exists (active or Void), do not append a duplicate row
+  if (payload && payload.id) {
+    const existingMatch = findTaskRow_(ss, payload.id);
+    if (existingMatch) {
+      const currentRow = existingMatch.sheet
+        .getRange(existingMatch.rowIndex, 1, 1, HEADERS.length)
+        .getValues()[0];
+      return {
+        ok: true,
+        task: rowToTask_(currentRow, existingMatch.sheetName),
+        deduplicated: true,
+      };
+    }
+  }
+
   const targetSheetName = sheetNameForTask_(payload.category, payload.scheduledDate);
   const sheet = ss.getSheetByName(targetSheetName);
   const sNo = Math.max(1, sheet.getLastRow());
@@ -190,9 +225,27 @@ function createTask_(payload) {
 
 function updateTask_(payload) {
   const ss = getSpreadsheet_();
-  const found = findTaskRow_(ss, payload.id);
-  if (!found) {
+  const matches = findAllTaskRows_(ss, payload.id);
+  if (matches.length === 0) {
     return createTask_(payload);
+  }
+
+  // Prefer the first non-Void row if duplicates exist; void any extra duplicate rows
+  let primaryIndex = 0;
+  for (let i = 0; i < matches.length; i++) {
+    const statusVal = String(matches[i].sheet.getRange(matches[i].rowIndex, 9).getValue() || '');
+    if (statusVal !== 'Void') {
+      primaryIndex = i;
+      break;
+    }
+  }
+
+  const found = matches[primaryIndex];
+  const now = new Date().toISOString();
+  for (let i = 0; i < matches.length; i++) {
+    if (i === primaryIndex) continue;
+    matches[i].sheet.getRange(matches[i].rowIndex, 9).setValue('Void');
+    matches[i].sheet.getRange(matches[i].rowIndex, 12).setValue(now);
   }
 
   const currentRow = found.sheet.getRange(found.rowIndex, 1, 1, HEADERS.length).getValues()[0];
@@ -209,7 +262,7 @@ function updateTask_(payload) {
     status: payload.status !== undefined ? payload.status : existing.status,
     doneAt: payload.doneAt !== undefined ? payload.doneAt : existing.doneAt,
     remarks: payload.remarks !== undefined ? payload.remarks : existing.remarks,
-    updatedAt: payload.updatedAt || new Date().toISOString(),
+    updatedAt: payload.updatedAt || now,
   };
 
   const targetSheetName = sheetNameForTask_(merged.category, merged.scheduledDate);
@@ -231,12 +284,14 @@ function updateTask_(payload) {
 
 function deleteTask_(id) {
   const ss = getSpreadsheet_();
-  const found = findTaskRow_(ss, id);
-  if (!found) return { ok: true, deleted: false };
+  const matches = findAllTaskRows_(ss, id);
+  if (matches.length === 0) return { ok: true, deleted: false };
   const now = new Date().toISOString();
-  found.sheet.getRange(found.rowIndex, 9).setValue('Void'); // Status column
-  found.sheet.getRange(found.rowIndex, 12).setValue(now);   // Updated At column
-  return { ok: true, deleted: true, status: 'Void' };
+  matches.forEach((found) => {
+    found.sheet.getRange(found.rowIndex, 9).setValue('Void'); // Status column
+    found.sheet.getRange(found.rowIndex, 12).setValue(now);   // Updated At column
+  });
+  return { ok: true, deleted: true, status: 'Void', count: matches.length };
 }
 
 function jsonResponse_(obj) {
